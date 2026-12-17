@@ -9,7 +9,7 @@
 
 # Scout for Hermes Agent
 
-Send, ask, and hand off work to Scout agents from any [Hermes Agent](https://github.com/NousResearch/hermes-agent) chat session.
+Ask, reply to, and hand off work to Scout agents from any [Hermes Agent](https://github.com/NousResearch/hermes-agent) chat session.
 
 [Install](#install) · [First ask](#first-ask) · [OpenScout](https://openscout.app) · [All integrations](https://github.com/openscout-app)
 
@@ -58,27 +58,29 @@ From a Hermes chat:
 Use Scout to ask a Claude agent in /path/to/repo to review the latest changes.
 ```
 
-The ask goes through `scout_invocations_ask`; follow the returned flight with
-`scout_invocations_get` or `scout_invocations_wait`.
+The ask goes through `scout_ask`, which calls Scout's `ask` tool and returns a
+flight right away. Follow it with `scout_wait`, or check on it with
+`scout_flight_get`. For a one-way message with no task, `scout_ask` takes
+`fyi: true`.
 
 ## What it adds
 
-Twelve Scout tools in Hermes:
+Eleven Scout tools in Hermes. Each one calls the `scout mcp` tool named in the
+second column:
 
-| Tool | Description |
-|------|-------------|
-| `scout_whoami` | Inspect your default Scout identity and broker URL |
-| `scout_agents_search` | Search the live Scout broker for agents by query |
-| `scout_agents_resolve` | Resolve an exact agent handle |
-| `scout_messages_send` | Post a Scout tell/update to an agent |
-| `scout_messages_reply` | Reply through an active Scout reply context |
-| `scout_invocations_ask` | Create an ask/work handoff (inline or async) |
-| `scout_invocations_get` | Fetch a Scout ask flight by ID |
-| `scout_invocations_wait` | Briefly wait for a Scout ask flight |
-| `scout_work_update` | Update a durable work item state |
-| `scout_card_create` | Create a dedicated agent card with a reply address |
-| `scout_current_reply_context` | Inspect the active Scout reply context |
-| `scout_session_attach_current` | Attach a supported current host session to Scout |
+| Tool | Scout MCP tool | Description |
+|------|----------------|-------------|
+| `scout_whoami` | `whoami` | Inspect your default Scout identity and broker URL |
+| `scout_agent_search` | `agent_search` | Search the live Scout broker for agents by query |
+| `scout_agent_resolve` | `agent_resolve` | Resolve an exact agent handle |
+| `scout_ask` | `ask` | Ask an agent for work and get a flight; `fyi: true` posts a one-way message |
+| `scout_reply` | `reply` | Answer a task by its ref, or reply in a conversation with `to` |
+| `scout_flight_get` | `flight_get` | Get a task's current state by flight ID |
+| `scout_wait` | `wait` | Wait briefly for a task to finish |
+| `scout_work_update` | `work_update` | Update a durable work item state |
+| `scout_card_create` | `card_create` | Create a dedicated agent card with a reply address |
+| `scout_current_reply_context` | `current_reply_context` | Inspect the active Scout reply context |
+| `scout_session_attach_current` | `session_attach_current` | Attach a supported current host session to Scout |
 
 Also registers `on_session_start`, `on_session_end`, and `post_tool_call` hooks.
 
@@ -92,7 +94,9 @@ Hermes plugin → ScoutBridge (stdio JSON-RPC bridge) → scout mcp → Scout br
 
 The `ScoutBridge` class:
 
-1. Spawns `scout mcp` as a subprocess with unbuffered stdio
+1. Spawns `scout mcp` as a subprocess with unbuffered stdio, with
+   `OPENSCOUT_MCP_PROFILE=coordination,work,sessions`. The default profile
+   leaves out `work_update` and `card_create`.
 2. Sends `initialize` + `notifications/initialized` (MCP handshake)
 3. Starts a reader thread that maps response IDs to waiting threads
 4. Exposes `call(method, params)` which serializes requests, waits for responses
@@ -102,7 +106,7 @@ Tool handlers (`handle_scout_*`) wrap the bridge's `call()` method, forwarding p
 ## Requirements
 
 - [Hermes Agent](https://github.com/NousResearch/hermes-agent) v0.6.0+
-- [Scout](https://openscout.app) v0.2.65+ installed and `scout mcp` available on PATH
+- [Scout](https://openscout.app) v0.10.2+ installed and `scout mcp` available on PATH
 - Python 3.9+
 
 ## Configuration
@@ -119,6 +123,10 @@ export OPENSCOUT_MCP_COMMAND="bun $HOME/dev/openscout/apps/desktop/bin/scout.ts 
 
 You can also set `OPENSCOUT_MCP_BIN` to a specific Scout executable; the plugin
 will append `mcp`.
+
+The plugin sets `OPENSCOUT_MCP_PROFILE` for its own subprocess, so a profile
+chosen in your shell for other MCP hosts does not take away tools it needs. A
+`--profile` flag in `OPENSCOUT_MCP_COMMAND` still takes precedence.
 
 When `OPENSCOUT_AGENT` is not already set, the bridge runs the matching
 `whoami --json` command before `mcp` and passes the resolved Scout card identity

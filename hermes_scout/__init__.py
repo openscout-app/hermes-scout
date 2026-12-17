@@ -7,6 +7,10 @@ Architecture:
 The ScoutBridge speaks JSON-RPC 2.0 over stdio using the Model Context Protocol.
 MCP requires a handshake (initialize → notifications/initialized) before any tool calls.
 Tool invocations use the `tools/call` method, not direct tool-name method calls.
+
+The plugin calls Scout's canonical MCP tool names (`ask`, `reply`, `wait`,
+`flight_get`, ...) and starts `scout mcp` with the profile that serves all of
+them, SCOUT_MCP_PROFILE.
 """
 
 import json
@@ -38,7 +42,7 @@ class ScoutBridge:
     def start(self) -> None:
         """Start the subprocess, perform MCP handshake, then start the reader."""
         command = _scout_mcp_command()
-        env = _scout_mcp_env(command)
+        env = _with_profile(_scout_mcp_env(command))
         self._proc = subprocess.Popen(
             command,
             stdin=subprocess.PIPE,
@@ -74,8 +78,8 @@ class ScoutBridge:
                 self._proc.kill()
             self._proc = None
 
-    def call(self, method: str, params: Optional[dict] = None) -> Any:
-        """Call a Scout MCP method and return the parsed result."""
+    def call(self, method: str, params: Optional[dict] = None, timeout: float = 60) -> Any:
+        """Call a Scout MCP method and return its result; raise on a JSON-RPC error."""
         if not self._proc:
             raise RuntimeError("ScoutBridge not started")
 
@@ -90,12 +94,16 @@ class ScoutBridge:
             raw = json.dumps(request) + "\n"
             self._proc.stdin.write(raw.encode("utf-8"))
             self._proc.stdin.flush()
-            event.wait(timeout=60)
+            event.wait(timeout=timeout)
             with self._lock:
                 resp = self._responses.pop(id_, None)
             if resp is None:
                 raise TimeoutError(f"Scout MCP call '{method}' timed out")
-            return resp
+            if "error" in resp:
+                error = resp["error"] or {}
+                message = error.get("message") if isinstance(error, dict) else str(error)
+                raise RuntimeError(f"Scout MCP call '{method}' failed: {message or error}")
+            return resp.get("result")
         finally:
             with self._lock:
                 self._pending.pop(id_, None)
@@ -133,7 +141,7 @@ class ScoutBridge:
             if id_:
                 with self._lock:
                     if id_ in self._pending:
-                        self._responses[id_] = msg.get("result", msg.get("error"))
+                        self._responses[id_] = msg
                         self._pending[id_].set()
 
 
@@ -142,6 +150,17 @@ class ScoutBridge:
 # ---------------------------------------------------------------------------
 
 _bridge: Optional[ScoutBridge] = None
+
+# The `scout mcp` profile the plugin starts: coordination tools (whoami,
+# agent_search, agent_resolve, ask, reply, wait, flight_get,
+# current_reply_context, session_attach_current) plus the work group
+# (work_update) and the sessions group (card_create). The default profile
+# leaves out work_update and card_create. A --profile flag in
+# OPENSCOUT_MCP_COMMAND still wins over this.
+SCOUT_MCP_PROFILE = "coordination,work,sessions"
+
+# Extra seconds the bridge waits beyond a tool's own wait budget.
+_CALL_MARGIN_SECONDS = 15
 
 
 def _scout_mcp_command() -> list[str]:
@@ -183,6 +202,13 @@ def _scout_mcp_env(command: list[str]) -> dict[str, str]:
             env["OPENSCOUT_AGENT"] = sender_id
     except Exception:
         pass
+    return env
+
+
+def _with_profile(env: dict[str, str]) -> dict[str, str]:
+    """Serve every tool the plugin calls, whatever profile the shell selects."""
+    env = dict(env)
+    env["OPENSCOUT_MCP_PROFILE"] = SCOUT_MCP_PROFILE
     return env
 
 
@@ -236,7 +262,7 @@ def _include_optional(args: dict[str, Any], **values: Any) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Tool schemas — derived from `scout mcp --json` / tools/list
+# Tool schemas — a subset of each `scout mcp` tool's inputSchema (tools/list)
 # ---------------------------------------------------------------------------
 
 SCHEMAS = {
@@ -251,8 +277,8 @@ SCHEMAS = {
             },
         },
     },
-    "scout_agents_search": {
-        "name": "scout_agents_search",
+    "scout_agent_search": {
+        "name": "scout_agent_search",
         "description": "Search the live Scout broker and discovered agent inventory "
         "for routing candidates.",
         "parameters": {
@@ -265,8 +291,8 @@ SCHEMAS = {
             "required": ["query"],
         },
     },
-    "scout_agents_resolve": {
-        "name": "scout_agents_resolve",
+    "scout_agent_resolve": {
+        "name": "scout_agent_resolve",
         "description": "Resolve one exact Scout agent handle or return ambiguity details.",
         "parameters": {
             "type": "object",
@@ -277,38 +303,72 @@ SCHEMAS = {
             "required": ["label"],
         },
     },
-    "scout_messages_send": {
-        "name": "scout_messages_send",
-        "description": "Post a broker-backed Scout tell/update.",
+    "scout_ask": {
+        "name": "scout_ask",
+        "description": "Ask a Scout agent to answer, review, or build something, and get a "
+        "flight to follow. Route with `to` (agent handle or launch profile) or with "
+        "`projectPath` (and `harness` when it matters). Set `fyi` to post a one-way "
+        "message with no task; `channel` posts an FYI to a channel. "
+        "replyMode='notify' (default) returns ids at once; replyMode='inline' waits "
+        "up to timeoutSeconds (max 90). Follow a flight with scout_wait or scout_flight_get.",
         "parameters": {
             "type": "object",
             "properties": {
                 "body": {"type": "string", "minLength": 1},
-                "targetLabel": {"type": "string"},
-                "currentDirectory": {"type": "string"},
+                "to": {"type": "string", "minLength": 1},
+                "projectPath": {"type": "string", "minLength": 1},
+                "harness": {"type": "string"},
                 "channel": {"type": "string"},
-                "shouldSpeak": {"type": "boolean"},
+                "fyi": {"type": "boolean"},
+                "replyMode": {"type": "string", "enum": ["none", "inline", "notify"]},
+                "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 90},
+                "currentDirectory": {"type": "string"},
             },
             "required": ["body"],
         },
     },
-    "scout_invocations_ask": {
-        "name": "scout_invocations_ask",
-        "description": "Create a broker-backed Scout ask/work handoff. "
-        "replyMode='inline' blocks until flight completes. "
-        "replyMode='none' returns IDs immediately. "
-        "replyMode='notify' returns immediately and notifies on completion.",
+    "scout_reply": {
+        "name": "scout_reply",
+        "description": "Answer a Scout task by its ref: a final answer by default, "
+        "progress=true for an update that keeps it open, failed=true to close it failed. "
+        "Use `to` instead of `ref` for a plain conversation reply.",
         "parameters": {
             "type": "object",
             "properties": {
                 "body": {"type": "string", "minLength": 1},
-                "targetLabel": {"type": "string"},
-                "targetAgentId": {"type": "string"},
+                "ref": {"type": "string", "minLength": 1},
+                "to": {"type": "string", "minLength": 1},
+                "progress": {"type": "boolean"},
+                "failed": {"type": "boolean"},
                 "currentDirectory": {"type": "string"},
-                "replyMode": {"type": "string", "enum": ["none", "inline", "notify"]},
-                "timeoutSeconds": {"type": "integer", "minimum": 1},
             },
             "required": ["body"],
+        },
+    },
+    "scout_flight_get": {
+        "name": "scout_flight_get",
+        "description": "Get the current state or result of a Scout task by its flight ID.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "flightId": {"type": "string"},
+                "currentDirectory": {"type": "string"},
+            },
+            "required": ["flightId"],
+        },
+    },
+    "scout_wait": {
+        "name": "scout_wait",
+        "description": "Wait briefly for a Scout task to finish and return its latest state. "
+        "When the budget runs out the task keeps going; wait again or check scout_flight_get.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "flightId": {"type": "string"},
+                "timeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 300},
+                "currentDirectory": {"type": "string"},
+            },
+            "required": ["flightId"],
         },
     },
     "scout_work_update": {
@@ -349,21 +409,6 @@ SCHEMAS = {
             "properties": {},
         },
     },
-    "scout_messages_reply": {
-        "name": "scout_messages_reply",
-        "description": "Reply to a Scout message or ask using the broker reply path.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "body": {"type": "string", "minLength": 1},
-                "conversationId": {"type": "string"},
-                "replyToMessageId": {"type": "string"},
-                "currentDirectory": {"type": "string"},
-                "shouldSpeak": {"type": "boolean"},
-            },
-            "required": ["body"],
-        },
-    },
     "scout_session_attach_current": {
         "name": "scout_session_attach_current",
         "description": "Attach the current agent session to the Scout broker conversation.",
@@ -378,31 +423,6 @@ SCHEMAS = {
             },
         },
     },
-    "scout_invocations_get": {
-        "name": "scout_invocations_get",
-        "description": "Get the result or current state of a Scout invocation by ID.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "flightId": {"type": "string"},
-                "currentDirectory": {"type": "string"},
-            },
-            "required": ["flightId"],
-        },
-    },
-    "scout_invocations_wait": {
-        "name": "scout_invocations_wait",
-        "description": "Block until a Scout invocation completes and return its result.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "flightId": {"type": "string"},
-                "timeoutSeconds": {"type": "integer", "minimum": 1},
-                "currentDirectory": {"type": "string"},
-            },
-            "required": ["flightId"],
-        },
-    },
 }
 
 
@@ -410,167 +430,111 @@ SCHEMAS = {
 # Tool handlers — all use tools/call
 # ---------------------------------------------------------------------------
 
+def _call_tool(name: str, args: dict[str, Any], timeout: float = 60) -> str:
+    result = _get_bridge().call("tools/call", {"name": name, "arguments": args}, timeout=timeout)
+    return _mcp_result_to_str(result)
+
+
 def handle_scout_whoami(params: dict, **kwargs) -> str:
-    cwd = params.get("currentDirectory")
-    result = _get_bridge().call("tools/call", {
-        "name": "whoami",
-        "arguments": {"currentDirectory": cwd} if cwd else {},
-    })
-    return _mcp_result_to_str(result)
+    return _call_tool("whoami", _include_optional({}, currentDirectory=params.get("currentDirectory")))
 
 
-def handle_scout_agents_search(params: dict, **kwargs) -> str:
-    query = params.get("query", "")
-    cwd = params.get("currentDirectory")
-    limit = params.get("limit", 20)
-    args = _include_optional({"query": query, "limit": limit}, currentDirectory=cwd)
-    result = _get_bridge().call("tools/call", {
-        "name": "agents_search",
-        "arguments": args,
-    })
-    return _mcp_result_to_str(result)
-
-
-def handle_scout_agents_resolve(params: dict, **kwargs) -> str:
-    label = params.get("label", "")
-    cwd = params.get("currentDirectory")
-    args = {"label": label}
-    if cwd:
-        args["currentDirectory"] = cwd
-    result = _get_bridge().call("tools/call", {
-        "name": "agents_resolve",
-        "arguments": args,
-    })
-    return _mcp_result_to_str(result)
-
-
-def handle_scout_messages_send(params: dict, **kwargs) -> str:
-    body = params.get("body", "")
-    targetLabel = params.get("targetLabel", "")
-    cwd = params.get("currentDirectory")
-    channel = params.get("channel")
-    shouldSpeak = params.get("shouldSpeak", False)
-
-    args: dict[str, Any] = _include_optional(
-        {"body": body},
-        targetLabel=targetLabel,
-        currentDirectory=cwd,
-        channel=channel,
+def handle_scout_agent_search(params: dict, **kwargs) -> str:
+    args = _include_optional(
+        {"query": params.get("query", ""), "limit": params.get("limit", 20)},
+        currentDirectory=params.get("currentDirectory"),
     )
-    if shouldSpeak:
-        args["shouldSpeak"] = shouldSpeak
-
-    result = _get_bridge().call("tools/call", {
-        "name": "messages_send",
-        "arguments": args,
-    })
-    return _mcp_result_to_str(result)
+    return _call_tool("agent_search", args)
 
 
-def handle_scout_invocations_ask(params: dict, **kwargs) -> str:
-    body = params.get("body", "")
-    targetLabel = params.get("targetLabel", "")
-    targetAgentId = params.get("targetAgentId")
-    cwd = params.get("currentDirectory")
-    replyMode = params.get("replyMode", "inline")
-    timeoutSeconds = params.get("timeoutSeconds", 120)
+def handle_scout_agent_resolve(params: dict, **kwargs) -> str:
+    args = _include_optional(
+        {"label": params.get("label", "")},
+        currentDirectory=params.get("currentDirectory"),
+    )
+    return _call_tool("agent_resolve", args)
 
-    args: dict[str, Any] = {"body": body, "replyMode": replyMode}
-    if targetLabel:
-        args["targetLabel"] = targetLabel
-    if targetAgentId:
-        args["targetAgentId"] = targetAgentId
-    if cwd:
-        args["currentDirectory"] = cwd
-    if replyMode == "inline":
-        args["timeoutSeconds"] = timeoutSeconds
 
-    result = _get_bridge().call("tools/call", {
-        "name": "invocations_ask",
-        "arguments": args,
-    })
-    return _mcp_result_to_str(result)
+def handle_scout_ask(params: dict, **kwargs) -> str:
+    fyi = bool(params.get("fyi"))
+    args: dict[str, Any] = _include_optional(
+        {"body": params.get("body", "")},
+        to=params.get("to"),
+        projectPath=params.get("projectPath"),
+        harness=params.get("harness"),
+        channel=params.get("channel"),
+        currentDirectory=params.get("currentDirectory"),
+    )
+    timeout: float = 60
+    if fyi:
+        args["fyi"] = True
+    else:
+        _include_optional(args, replyMode=params.get("replyMode"))
+        if args.get("replyMode") == "inline":
+            budget = params.get("timeoutSeconds")
+            if budget:
+                args["timeoutSeconds"] = budget
+            timeout = (budget or 30) + _CALL_MARGIN_SECONDS
+    return _call_tool("ask", args, timeout=timeout)
+
+
+def handle_scout_reply(params: dict, **kwargs) -> str:
+    args: dict[str, Any] = _include_optional(
+        {"body": params.get("body", "")},
+        ref=params.get("ref"),
+        to=params.get("to"),
+        currentDirectory=params.get("currentDirectory"),
+    )
+    if params.get("progress"):
+        args["progress"] = True
+    if params.get("failed"):
+        args["failed"] = True
+    return _call_tool("reply", args)
+
+
+def handle_scout_flight_get(params: dict, **kwargs) -> str:
+    args = _include_optional(
+        {"flightId": params.get("flightId", "")},
+        currentDirectory=params.get("currentDirectory"),
+    )
+    return _call_tool("flight_get", args)
+
+
+def handle_scout_wait(params: dict, **kwargs) -> str:
+    budget = params.get("timeoutSeconds")
+    args = _include_optional(
+        {"flightId": params.get("flightId", "")},
+        timeoutSeconds=budget,
+        currentDirectory=params.get("currentDirectory"),
+    )
+    return _call_tool("wait", args, timeout=(budget or 30) + _CALL_MARGIN_SECONDS)
 
 
 def handle_scout_work_update(params: dict, **kwargs) -> str:
-    workId = params.get("workId", "")
-    state = params.get("state")
-    title = params.get("title")
-    summary = params.get("summary")
-    cwd = params.get("currentDirectory")
-
-    work: dict[str, Any] = {"workId": workId}
-    if state:
-        work["state"] = state
-    if title:
-        work["title"] = title
-    if summary:
-        work["summary"] = summary
-
-    args: dict[str, Any] = {"work": work}
-    if cwd:
-        args["currentDirectory"] = cwd
-
-    result = _get_bridge().call("tools/call", {
-        "name": "work_update",
-        "arguments": args,
-    })
-    return _mcp_result_to_str(result)
+    work = _include_optional(
+        {"workId": params.get("workId", "")},
+        state=params.get("state"),
+        title=params.get("title"),
+        summary=params.get("summary"),
+    )
+    args = _include_optional({"work": work}, currentDirectory=params.get("currentDirectory"))
+    return _call_tool("work_update", args)
 
 
 def handle_scout_card_create(params: dict, **kwargs) -> str:
-    cwd = params.get("currentDirectory")
-    agentName = params.get("agentName")
-    displayName = params.get("displayName")
-    harness = params.get("harness")
-    model = params.get("model")
-
-    args: dict[str, Any] = {}
-    if cwd:
-        args["currentDirectory"] = cwd
-    if agentName:
-        args["agentName"] = agentName
-    if displayName:
-        args["displayName"] = displayName
-    if harness:
-        args["harness"] = harness
-    if model:
-        args["model"] = model
-
-    result = _get_bridge().call("tools/call", {
-        "name": "card_create",
-        "arguments": args,
-    })
-    return _mcp_result_to_str(result)
+    args = _include_optional(
+        {},
+        currentDirectory=params.get("currentDirectory"),
+        agentName=params.get("agentName"),
+        displayName=params.get("displayName"),
+        harness=params.get("harness"),
+        model=params.get("model"),
+    )
+    return _call_tool("card_create", args)
 
 
 def handle_scout_current_reply_context(params: dict, **kwargs) -> str:
-    result = _get_bridge().call("tools/call", {
-        "name": "current_reply_context",
-        "arguments": {},
-    })
-    return _mcp_result_to_str(result)
-
-
-def handle_scout_messages_reply(params: dict, **kwargs) -> str:
-    body = params.get("body", "")
-    conversationId = params.get("conversationId")
-    replyToMessageId = params.get("replyToMessageId")
-    cwd = params.get("currentDirectory")
-    shouldSpeak = params.get("shouldSpeak", False)
-    args: dict[str, Any] = _include_optional(
-        {"body": body},
-        conversationId=conversationId,
-        replyToMessageId=replyToMessageId,
-        currentDirectory=cwd,
-    )
-    if shouldSpeak:
-        args["shouldSpeak"] = shouldSpeak
-    result = _get_bridge().call("tools/call", {
-        "name": "messages_reply",
-        "arguments": args,
-    })
-    return _mcp_result_to_str(result)
+    return _call_tool("current_reply_context", {})
 
 
 def handle_scout_session_attach_current(params: dict, **kwargs) -> str:
@@ -582,37 +546,7 @@ def handle_scout_session_attach_current(params: dict, **kwargs) -> str:
         alias=params.get("alias"),
         displayName=params.get("displayName"),
     )
-    result = _get_bridge().call("tools/call", {
-        "name": "session_attach_current",
-        "arguments": args,
-    })
-    return _mcp_result_to_str(result)
-
-
-def handle_scout_invocations_get(params: dict, **kwargs) -> str:
-    flightId = params.get("flightId", "")
-    cwd = params.get("currentDirectory")
-    args: dict[str, Any] = _include_optional({"flightId": flightId}, currentDirectory=cwd)
-    result = _get_bridge().call("tools/call", {
-        "name": "invocations_get",
-        "arguments": args,
-    })
-    return _mcp_result_to_str(result)
-
-
-def handle_scout_invocations_wait(params: dict, **kwargs) -> str:
-    flightId = params.get("flightId", "")
-    timeoutSeconds = params.get("timeoutSeconds", 120)
-    cwd = params.get("currentDirectory")
-    args: dict[str, Any] = _include_optional(
-        {"flightId": flightId, "timeoutSeconds": timeoutSeconds},
-        currentDirectory=cwd,
-    )
-    result = _get_bridge().call("tools/call", {
-        "name": "invocations_wait",
-        "arguments": args,
-    })
-    return _mcp_result_to_str(result)
+    return _call_tool("session_attach_current", args)
 
 
 # ---------------------------------------------------------------------------
@@ -649,13 +583,12 @@ def register(ctx):
 
     tools = [
         ("scout_whoami", SCHEMAS["scout_whoami"], handle_scout_whoami),
-        ("scout_agents_search", SCHEMAS["scout_agents_search"], handle_scout_agents_search),
-        ("scout_agents_resolve", SCHEMAS["scout_agents_resolve"], handle_scout_agents_resolve),
-        ("scout_messages_send", SCHEMAS["scout_messages_send"], handle_scout_messages_send),
-        ("scout_messages_reply", SCHEMAS["scout_messages_reply"], handle_scout_messages_reply),
-        ("scout_invocations_ask", SCHEMAS["scout_invocations_ask"], handle_scout_invocations_ask),
-        ("scout_invocations_get", SCHEMAS["scout_invocations_get"], handle_scout_invocations_get),
-        ("scout_invocations_wait", SCHEMAS["scout_invocations_wait"], handle_scout_invocations_wait),
+        ("scout_agent_search", SCHEMAS["scout_agent_search"], handle_scout_agent_search),
+        ("scout_agent_resolve", SCHEMAS["scout_agent_resolve"], handle_scout_agent_resolve),
+        ("scout_ask", SCHEMAS["scout_ask"], handle_scout_ask),
+        ("scout_reply", SCHEMAS["scout_reply"], handle_scout_reply),
+        ("scout_flight_get", SCHEMAS["scout_flight_get"], handle_scout_flight_get),
+        ("scout_wait", SCHEMAS["scout_wait"], handle_scout_wait),
         ("scout_work_update", SCHEMAS["scout_work_update"], handle_scout_work_update),
         ("scout_card_create", SCHEMAS["scout_card_create"], handle_scout_card_create),
         ("scout_current_reply_context", SCHEMAS["scout_current_reply_context"], handle_scout_current_reply_context),

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "hermes-scout"
 version = "0.2.65.dev0"
-description = "Scout messaging integration for Hermes Agent — send, ask, and broadcast to Scout agents"
+description = "Scout integration for Hermes Agent — ask, reply to, and hand off work to Scout agents"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.9"
