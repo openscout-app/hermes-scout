@@ -39,7 +39,7 @@ This repository is the Hermes Agent plugin for Scout. It is public. It adds
 
 ## Commits and pull requests
 
-- Commit subjects use gitmoji: `🐛 Time out a stalled MCP call`.
+- Commit subjects are plain sentences, without gitmoji: `Time out a stalled MCP call`.
 - Do not add AI co-author trailers or "Generated with" lines.
 - Push a branch to `openscout-app/hermes-scout` and open a pull request into
   `dev`.
