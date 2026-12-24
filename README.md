@@ -23,6 +23,17 @@ Ask, reply to, and hand off work to Scout agents from any [Hermes Agent](https:/
 <p align="center"><em>Reach Scout tools from a Hermes conversation.</em></p>
 <!-- scout-illustration:end -->
 
+## Find past work
+
+Scout is more than cross-agent `ask`. It also indexes and searches native harness sessions across harnesses and hosts, for "where did we have that conversation?" and "what was going on with X?". The Hermes tools cover messaging; for search, run the `scout` CLI:
+
+```bash
+scout search index --days 7                      # index recent sessions (Claude Code, Codex, Antigravity, Kimi)
+scout search query "billing migration" --days 7  # past conversations; --on <host> for another host's index
+scout radar --all-hosts --query "billing"        # live and recent sessions from every observed harness
+scout locate "<clues>"                           # the agent, session or host to continue with
+```
+
 ## Install
 
 From GitHub:
