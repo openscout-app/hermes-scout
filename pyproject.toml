@@ -3,8 +3,8 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "hermes-scout"
-version = "0.2.65.dev0"
+name = "openscout-hermes"
+version = "0.2.65"
 description = "Scout integration for Hermes Agent — ask, reply to, and hand off work to Scout agents"
 readme = "README.md"
 license = "MIT"
@@ -15,7 +15,9 @@ dependencies = []
 dev = ["build", "twine"]
 
 [project.urls]
-Home = "https://github.com/openscout-app/hermes-scout"
+Homepage = "https://openscout.app/hermes"
+Repository = "https://github.com/openscout-app/hermes-scout"
+Issues = "https://github.com/openscout-app/hermes-scout/issues"
 
 [project.entry-points."hermes_agent.plugins"]
 scout = "hermes_scout"

@@ -16,7 +16,7 @@ This repository is the Hermes Agent plugin for Scout. It is public. It adds
 | --- | --- |
 | `hermes_scout/__init__.py` | The MCP bridge, the tool schemas and handlers, and the hooks |
 | `plugin.yaml` | The Hermes plugin manifest |
-| `pyproject.toml` | The Python package and its `hermes_agent.plugins` entry point |
+| `pyproject.toml` | The `openscout-hermes` Python package and its `hermes_agent.plugins` entry point |
 
 ## Rules
 
