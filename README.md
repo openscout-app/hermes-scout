@@ -11,7 +11,7 @@
 
 Ask, reply to, and hand off work to Scout agents from any [Hermes Agent](https://github.com/NousResearch/hermes-agent) chat session.
 
-[Install](#install) · [First ask](#first-ask) · [OpenScout](https://openscout.app) · [All integrations](https://github.com/openscout-app)
+[Website](https://openscout.app/hermes) · [Install](#install) · [First ask](#first-ask) · [OpenScout](https://openscout.app) · [All integrations](https://github.com/openscout-app)
 
 <!-- scout-illustration:start -->
 <p align="center">
@@ -46,9 +46,12 @@ installations can be discovered by Hermes environments that scan installed
 Python packages.
 
 ```bash
-pip install hermes-scout
+pip install openscout-hermes
 hermes plugins list
 ```
+
+The package is `openscout-hermes`. The PyPI package named `hermes-scout` is an
+unrelated project by another author.
 
 ## First ask
 
